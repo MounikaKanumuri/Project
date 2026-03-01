@@ -1,0 +1,540 @@
+import { useState, useEffect } from 'react';
+import * as api from '../../services/api';
+import ChatPanel from '../../components/ChatPanel';
+import ChatsListPanel from '../../components/ChatsListPanel';
+import { useAuth } from '../../context/AuthContext';
+import { generateChatReport } from '../../utils/reportGenerator';
+import BatchDetails from './BatchDetails';
+import GuideTimeline from './GuideTimeline';
+import ExcelImportProblem from './ExcelImportProblem';
+import GuideSearch from '../admin/GuideSearch';
+import ConfirmationDialog from '../../components/ConfirmationDialog';
+import MeetingsModal from '../../components/MeetingsModal';
+import './GuideDashboard.css';
+
+function GuideDashboard() {
+  const [activeTab, setActiveTab] = useState('problems');
+  const [problems, setProblems] = useState([]);
+  const [coes, setCoes] = useState([]);
+  const [batches, setBatches] = useState([]);
+  const [optedTeams, setOptedTeams] = useState([]);
+  const [submissions, setSubmissions] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedBatch, setSelectedBatch] = useState(null);
+  const [showAddProblem, setShowAddProblem] = useState(false);
+  const [showImportExcel, setShowImportExcel] = useState(false);
+  const [chatsListOpen, setChatsListOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [selectedChat, setSelectedChat] = useState(null);
+  const [currentChatData, setCurrentChatData] = useState(null);
+  const { user } = useAuth();
+  const [unreadMap, setUnreadMap] = useState({});
+  const [unreadTotal, setUnreadTotal] = useState(0);
+  const [newProblem, setNewProblem] = useState({ title: '', description: '', coeId: '', targetYear: '', datasetUrl: '', researchArea: '' });
+  const [dialog, setDialog] = useState({ isOpen: false, title: '', message: '', type: 'info', onConfirm: null, confirmText: 'OK', cancelText: 'Cancel', showCancel: true });
+  const [showMeetings, setShowMeetings] = useState(false);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [filteredProblems, setFilteredProblems] = useState([]);
+
+  const TARGET_YEARS = ['2nd', '3rd', '4th'];
+
+  const YEAR_LABELS = {
+    '2nd': '2nd - Real Time Project',
+    '3rd': '3rd - Mini Project',
+    '4th': '4th - Major Project'
+  };
+
+  const fetchData = async () => {
+    try {
+      const [problemsRes, coesRes, batchesRes, optedRes, submissionsRes] = await Promise.all([
+        api.getMyProblems(),
+        api.getAllCOEs(),
+        api.getMyBatches(),
+        api.getOptedTeams(),
+        api.getGuideSubmissions()
+      ]);
+      setProblems(problemsRes.data.data || []);
+      setFilteredProblems(problemsRes.data.data || []);
+      setCoes(coesRes.data.data || []);
+      setBatches(batchesRes.data.data || []);
+      setOptedTeams(optedRes.data.data || []);
+      setSubmissions(submissionsRes.data.data || []);
+    } catch (error) {
+      console.error('Failed to fetch data');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchData();
+  }, []);
+
+  // Helper: determine the lastReadAt timestamp for the current user (fallback to role-only entry for legacy docs)
+  const getLastReadForUser = (chat) => {
+    if (!chat.readBy || chat.readBy.length === 0) return null;
+    // prefer entry matching the exact userId
+    const specificEntry = chat.readBy.find(r => {
+      if (!r.userId) return false;
+      const rid = typeof r.userId === 'object' ? r.userId._id || r.userId : r.userId;
+      return rid === user._id;
+    });
+    if (specificEntry) return new Date(specificEntry.lastReadAt);
+    // fallback to matching by role (old records may only have role)
+    const roleEntry = chat.readBy.find(r => r.role === user.role);
+    return roleEntry ? new Date(roleEntry.lastReadAt) : null;
+  };
+
+  // Calculate unread counts for guide
+  const refreshUnreadCounts = async () => {
+    try {
+      const res = await api.getGuideChats();
+      const chats = res.data.data || [];
+      // Aggregate unread counts per batch (sum across team chats in the batch)
+      const map = {};
+      let total = 0;
+      chats.forEach(chat => {
+        const lastReadAt = getLastReadForUser(chat);
+        const unread = (chat.messages || []).filter(
+          m => m.senderType === 'student' && (!lastReadAt || new Date(m.timestamp) > lastReadAt)
+        ).length;
+        const batchKey = chat.batchId?._id || chat.batchId || '';
+        if (!map[batchKey]) map[batchKey] = 0;
+        map[batchKey] += unread;
+        total += unread;
+      });
+      setUnreadMap(map);
+      setUnreadTotal(total);
+    } catch (err) {
+      console.error('Failed to refresh unread counts', err);
+    }
+  };
+
+  useEffect(() => {
+    // refresh unread counts initially and when batches change
+    refreshUnreadCounts();
+  }, [batches]);
+
+  // Poll unread counts in real time while dashboard is open
+  useEffect(() => {
+    const id = setInterval(() => {
+      refreshUnreadCounts();
+    }, 3000);
+    return () => clearInterval(id);
+  }, []);
+
+  const handleSearch = async (value) => {
+    setSearchTerm(value);
+
+    if (!value.trim()) {
+      setFilteredProblems(problems);
+      return;
+    }
+
+    try {
+      const response = await api.searchProblems(value);
+      setFilteredProblems(response.data.data || []);
+    } catch (error) {
+      console.error('Error searching problems:', error);
+      // Fallback to local filtering
+      const filtered = problems.filter(p =>
+        p.title.toLowerCase().includes(value.toLowerCase()) ||
+        p.description?.toLowerCase().includes(value.toLowerCase())
+      );
+      setFilteredProblems(filtered);
+    }
+  };
+
+  const handleAddProblem = async (e) => {
+    e.preventDefault();
+    try {
+      await api.createProblem(newProblem);
+      setNewProblem({ title: '', description: '', coeId: '', targetYear: '', datasetUrl: '', researchArea: '' });
+      setShowAddProblem(false);
+      fetchData();
+    } catch (error) {
+      showDialog('Error', error.response?.data?.message || 'Failed to add problem', 'danger');
+    }
+  };
+
+  const handleDeleteProblem = async (id) => {
+    showDialog('Delete Problem', 'Are you sure you want to delete this problem statement?', 'danger', async () => {
+      try {
+        await api.deleteProblem(id);
+        showDialog('Success', 'Problem statement deleted successfully!', 'success', () => {
+          fetchData();
+        }, false, 'OK');
+      } catch (error) {
+        showDialog('Error', error.response?.data?.message || 'Failed to delete', 'danger');
+      }
+    });
+  };
+
+  const handleAllot = async (batchId, problemId) => {
+    try {
+      await api.allotProblem(batchId, problemId);
+      showDialog('Success', 'Team allotted successfully!', 'success', () => {
+        fetchData();
+      }, false, 'OK');
+    } catch (error) {
+      showDialog('Error', error.response?.data?.message || 'Failed to allot', 'danger');
+    }
+  };
+
+  const handleReject = async (batchId, problemId) => {
+    showDialog('Reject Request', 'Are you sure you want to reject this request?', 'warning', async () => {
+      try {
+        await api.rejectProblem(batchId, problemId);
+        showDialog('Success', 'Request rejected successfully!', 'success', () => {
+          fetchData();
+        }, false, 'OK');
+      } catch (error) {
+        showDialog('Error', error.response?.data?.message || 'Failed to reject', 'danger');
+      }
+    });
+  };
+
+  const getAcceptedSubmissionsCount = (batchId) => {
+    return (submissions || []).filter(s => (s.batchId?._id || s.batchId) === batchId && s.status === 'accepted').length;
+  };
+
+  const showDialog = (title, message, type = 'info', onConfirm = null, showCancel = true, confirmText = null) => {
+    // Only set if not already open with the same ID or similar to prevent racing
+    setDialog({
+      isOpen: true,
+      title,
+      message,
+      type,
+      onConfirm: async () => {
+        // Close the dialog first to prevent racing with nested showDialog calls
+        setDialog(prev => ({ ...prev, isOpen: false }));
+        if (onConfirm) {
+          try {
+            await onConfirm();
+          } catch (err) {
+            console.error('Dialog confirm error:', err);
+          }
+        }
+      },
+      showCancel,
+      confirmText: confirmText || (onConfirm ? (type === 'danger' ? 'Delete' : 'Yes') : 'OK'),
+      cancelText: 'Cancel'
+    });
+  };
+
+  const handleSelectTeam = (teamData) => {
+    setSelectedChat(teamData);
+    setChatOpen(true);
+    // refresh immediately so batch badge updates as chat is opened
+    setTimeout(() => refreshUnreadCounts(), 200);
+  };
+
+  const handleChatClose = () => {
+    setChatOpen(false);
+    // refresh unread counts when chat closed
+    refreshUnreadCounts();
+  };
+
+  useEffect(() => {
+    // when current chat data changes (new messages or load), refresh unread counts
+    if (currentChatData) refreshUnreadCounts();
+  }, [currentChatData]);
+
+  const handleDownloadReport = async () => {
+    if (selectedChat && currentChatData) {
+      try {
+        const batch = batches.find(b => b._id === selectedChat.batchId);
+        const guideName = currentChatData.guideId?.name || 'Guide';
+        generateChatReport(currentChatData, batch?.teamName || 'Team', guideName);
+      } catch (error) {
+        console.error('Error generating report:', error);
+      }
+    }
+  };
+
+  if (loading) return <div className="loading">Loading...</div>;
+  if (selectedBatch) return <BatchDetails batchId={selectedBatch} onBack={() => { setSelectedBatch(null); fetchData(); }} />;
+
+  return (
+    <div className="guide-dashboard">
+      <div className="dashboard-header">
+        <div className="header-left">
+          <h1>👨‍🏫 Guide Dashboard</h1>
+          <p>Manage your problem statements and teams</p>
+        </div>
+        <div className="header-right">
+          <button
+            className="messages-btn"
+            onClick={() => { setChatsListOpen(true); refreshUnreadCounts(); }}
+            title="View team messages"
+          >
+            💬 Messages
+            {unreadTotal > 0 && (
+              <span className="messages-badge">{unreadTotal}</span>
+            )}
+          </button>
+          {chatOpen && selectedChat && (
+            <button
+              className="download-report-btn"
+              onClick={handleDownloadReport}
+              title="Download chat report"
+            >
+              📄 Report
+            </button>
+          )}
+        </div>
+      </div>
+      {showMeetings && (
+        <MeetingsModal open={showMeetings} onClose={() => setShowMeetings(false)} batches={batches} />
+      )}
+
+      <div className="stats-row">
+        <div className="stat-card"><div className="stat-icon">📋</div><div className="stat-value">{(problems || []).length}</div><div className="stat-label">My Problems</div></div>
+        <div className="stat-card"><div className="stat-icon">⏳</div><div className="stat-value">{(optedTeams || []).length}</div><div className="stat-label">Pending Requests</div></div>
+        <div className="stat-card"><div className="stat-icon">👥</div><div className="stat-value">{(batches || []).length}</div><div className="stat-label">Allotted Teams</div></div>
+        <div className="stat-card"><div className="stat-icon">✅</div><div className="stat-value">{(batches || []).filter(b => b?.status === 'Completed').length}</div><div className="stat-label">Completed</div></div>
+      </div>
+
+      <div className="tabs">
+        <button className={`tab ${activeTab === 'problems' ? 'active' : ''}`} onClick={() => setActiveTab('problems')}>📋 My Problem Statements</button>
+        <button className={`tab ${activeTab === 'requests' ? 'active' : ''}`} onClick={() => setActiveTab('requests')}>⏳ Pending Requests ({optedTeams.length})</button>
+        <button className={`tab ${activeTab === 'teams' ? 'active' : ''}`} onClick={() => setActiveTab('teams')}>👥 My Teams</button>
+        <button className={`tab ${activeTab === 'submissions' ? 'active' : ''}`} onClick={() => setActiveTab('submissions')}>📅 Timeline</button>
+        <button className={`tab ${activeTab === 'guide-search' ? 'active' : ''}`} onClick={() => setActiveTab('guide-search')}>🔍 Search Batches</button>
+        <button className={`tab ${activeTab === 'meetings' ? 'active' : ''}`} onClick={() => { setActiveTab('meetings'); setShowMeetings(true); }}>📅 Meetings</button>
+      </div>
+
+      {activeTab === 'problems' && (
+        <div className="tab-content">
+          <div className="section-header">
+            <h2>📋 My Problem Statements</h2>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button className="btn btn-primary" onClick={() => { setShowAddProblem(true); setShowImportExcel(false); }}>+ Add Problem</button>
+              <button className="btn btn-secondary" onClick={() => { setShowImportExcel(true); setShowAddProblem(false); }} style={{ backgroundColor: '#17a2b8' }}>📊 Import from Excel</button>
+            </div>
+          </div>
+          {showImportExcel && (
+            <ExcelImportProblem
+              coes={coes}
+              targetYears={TARGET_YEARS}
+              onImportComplete={() => {
+                setShowImportExcel(false);
+                fetchData();
+              }}
+              onCancel={() => setShowImportExcel(false)}
+            />
+          )}
+          {showAddProblem && (
+            <div className="card" style={{ marginBottom: '20px' }}>
+              <form onSubmit={handleAddProblem}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px' }}>
+                  <div className="form-group"><label>COE</label>
+                    <select value={newProblem.coeId} onChange={(e) => setNewProblem({ ...newProblem, coeId: e.target.value })} required>
+                      <option value="">Select COE</option>
+                      {coes.map(c => <option key={c._id} value={c._id}>{c.name}</option>)}
+                    </select>
+                  </div>
+                  <div className="form-group"><label>Target Year</label>
+                    <select value={newProblem.targetYear} onChange={(e) => setNewProblem({ ...newProblem, targetYear: e.target.value })} required>
+                      <option value="">Select Year</option>
+                      {TARGET_YEARS.map(y => <option key={y} value={y}>{YEAR_LABELS[y]}</option>)}
+                    </select>
+                  </div>
+                </div>
+                <div className="form-group"><label>Title</label><input type="text" value={newProblem.title} onChange={(e) => setNewProblem({ ...newProblem, title: e.target.value })} required /></div>
+                <div className="form-group"><label>Description</label><textarea value={newProblem.description} onChange={(e) => setNewProblem({ ...newProblem, description: e.target.value })} rows={3} /></div>
+                <div className="form-group"><label>Research Area (optional)</label><input type="text" value={newProblem.researchArea} onChange={(e) => setNewProblem({ ...newProblem, researchArea: e.target.value })} placeholder="e.g., Machine Learning, IoT, Data Science" /></div>
+                <div className="form-group"><label>Dataset URL (optional)</label><input type="url" value={newProblem.datasetUrl} onChange={(e) => setNewProblem({ ...newProblem, datasetUrl: e.target.value })} /></div>
+                <div style={{ display: 'flex', gap: '10px' }}><button type="submit" className="btn btn-primary">Save</button><button type="button" className="btn btn-secondary" onClick={() => setShowAddProblem(false)}>Cancel</button></div>
+                <div style={{ marginTop: '10px', padding: '10px', backgroundColor: '#f0f4ff', borderRadius: '4px', fontSize: '12px', color: '#666' }}>
+                  💡 Tip: You can also import multiple problems at once using the "Import from Excel" button
+                </div>
+              </form>
+            </div>
+          )}
+          {problems.length === 0 ? <div className="card empty-state"><h3>No Problem Statements Yet</h3><p>Add your first problem statement to get started</p></div> : (
+            <>
+              <div style={{ marginBottom: '20px' }}>
+                <input
+                  type="text"
+                  placeholder="Search your problems by title or description..."
+                  value={searchTerm}
+                  onChange={(e) => handleSearch(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '10px 12px',
+                    borderRadius: '4px',
+                    border: '1px solid #cbd5e0',
+                    fontSize: '14px',
+                    boxSizing: 'border-box'
+                  }}
+                />
+              </div>
+              <div className="grid grid-2">
+                {filteredProblems.map(p => (
+                  <div className="card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start' }}>
+                      <div>
+                        <h3 style={{ margin: '0 0 10px 0' }}>{p?.title || 'Untitled Problem'}</h3>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                          <span className="timeline-badge badge-info">{p?.coeId?.name || 'No COE'}</span>
+                          <span className="timeline-badge badge-warning">{p?.targetYear || 'N/A'} Year</span>
+                          {p?.researchArea && <span className="timeline-badge badge-success">{p.researchArea}</span>}
+                        </div>
+                      </div>
+                      {(!p?.selectedBatchCount || p.selectedBatchCount === 0) && (
+                        <button
+                          className="delete-btn-container"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (p?._id) handleDeleteProblem(p._id);
+                          }}
+                          title="Delete problem statement"
+                        >
+                          <span className="delete-icon">🗑️</span>
+                        </button>
+                      )}
+                    </div>
+                    <p style={{ color: '#666', margin: '10px 0' }}>{p?.description || 'No description provided'}</p>
+                    {p?.allottedTeamName && (
+                      <div style={{ fontSize: '14px', color: '#28a745', fontWeight: '600' }}>
+                        ✓ Allotted to: {p.allottedTeamName}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'requests' && (
+        <div className="tab-content">
+          <h2>⏳ Pending Team Requests</h2>
+          {optedTeams.length === 0 ? <div className="card empty-state"><h3>No Pending Requests</h3><p>Teams that opt for your problems will appear here</p></div> : (
+            <div className="grid grid-2">
+              {optedTeams.map((t, idx) => (
+                <div key={`${t._id}-${t.optedProblemId?._id || idx}`} className="card">
+                  <div className="batch-icon">👥</div>
+                  <h3>{t.teamName}</h3>
+                  <p style={{ color: '#667eea', fontWeight: '500', marginBottom: '10px' }}>
+                    <strong>Year:</strong> {t.year || 'N/A'} • <strong>Branch:</strong> {t.branch || 'N/A'}
+                  </p>
+                  <p style={{ color: '#667eea', fontWeight: '500', marginBottom: '10px' }}>
+                    <strong>Project Type:</strong> {t.optedProblemId?.targetYear === '2nd' ? 'Real Time Project' : t.optedProblemId?.targetYear === '3rd' ? 'Mini Project' : t.optedProblemId?.targetYear === '4th' ? 'Major Project' : 'N/A'}
+                  </p>
+                  <p><strong>Leader:</strong> {t?.leaderStudentId?.name || 'Unknown'}</p>
+                  <p><strong>Problem:</strong> {t?.optedProblemId?.title || 'No Problem'}</p>
+                  <p><strong>COE:</strong> {t?.coeId?.name || 'No COE'}</p>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '15px' }}>
+                    <button className="btn btn-primary" onClick={() => handleAllot(t._id, t.optedProblemId?._id)}>✅ Allot</button>
+                    <button className="btn btn-danger" onClick={() => handleReject(t._id, t.optedProblemId?._id)}>❌ Reject</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'teams' && (
+        <div className="tab-content">
+          <h2>👥 My Allotted Teams</h2>
+          {batches.length === 0 ? <div className="card empty-state"><h3>No Teams Allotted Yet</h3><p>Allot teams from pending requests</p></div> : (
+            <div className="grid grid-3">
+              {batches.map(b => (
+                <div key={b._id} className="batch-card">
+                  <div className="batch-status">
+                    <span className={`timeline-badge badge-${b.status === 'Completed' ? 'success' : b.status === 'In Progress' ? 'warning' : 'info'}`}>
+                      {b.status}
+                    </span>
+                  </div>
+                  <div className="batch-icon">👥</div>
+                  <h3>{b.teamName}</h3>
+                  <div style={{ marginBottom: '12px' }}>
+                    <span style={{ fontSize: '12px', color: '#718096' }}>Year: <strong>{b.year}</strong></span>
+                  </div>
+                  <p className="batch-leader">Leader: <strong>{b?.leaderStudentId?.name || 'Unknown'}</strong></p>
+                  <div className="batch-problem" style={{
+                    background: '#ebf4ff',
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    color: '#2b6cb0',
+                    fontWeight: '600',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    justifyContent: 'center',
+                    margin: '10px 0'
+                  }}>
+                    📋 {b?.problemId?.title || 'Not Assigned'}
+                  </div>
+                  <div className="batch-submissions" style={{
+                    color: '#38a169',
+                    fontSize: '14px',
+                    fontWeight: '600',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    justifyContent: 'center',
+                    marginBottom: '15px'
+                  }}>
+                    <span style={{ backgroundColor: '#c6f6d5', padding: '2px 6px', borderRadius: '4px' }}>✅ Accepted Submissions: {getAcceptedSubmissionsCount(b._id)}</span>
+                  </div>
+                  <button
+                    className="batch-action-btn"
+                    onClick={() => setSelectedBatch(b._id)}
+                  >
+                    View Details →
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'submissions' && <GuideTimeline />}
+
+      {activeTab === 'guide-search' && (
+        <div className="tab-content">
+          <GuideSearch />
+        </div>
+      )}
+
+      <ConfirmationDialog
+        isOpen={dialog.isOpen}
+        title={dialog.title}
+        message={dialog.message}
+        type={dialog.type}
+        onConfirm={dialog.onConfirm}
+        onCancel={() => setDialog(prev => ({ ...prev, isOpen: false }))}
+        confirmText={dialog.confirmText}
+        cancelText={dialog.cancelText}
+        showCancel={dialog.showCancel}
+      />
+
+      <ChatsListPanel
+        batches={batches}
+        isOpen={chatsListOpen}
+        onClose={() => { setChatsListOpen(false); refreshUnreadCounts(); }}
+        onSelectTeam={handleSelectTeam}
+        unreadMap={unreadMap}
+      />
+
+      {selectedChat && (
+        <ChatPanel
+          batchId={selectedChat.batchId}
+          teamMemberId={selectedChat.teamMemberId}
+          isOpen={chatOpen}
+          onClose={handleChatClose}
+          onChatLoaded={setCurrentChatData}
+        />
+      )}
+    </div>
+  );
+}
+
+export default GuideDashboard;
